@@ -1,0 +1,8 @@
+sdk-version: 2.9.0
+name: daml-lab
+version: 0.1.0
+# Workspace root — defines the multi-package project.
+# Run `daml build --all` from this directory to build all packages.
+packages:
+  - subscription-protocol
+  - subscription-protocol-tests

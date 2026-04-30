@@ -1,0 +1,11 @@
+sdk-version: 2.9.0
+name: subscription-protocol-tests
+version: 0.1.0
+source: src
+build-options:
+  - --target=1.14
+dependencies:
+  - daml-prim
+  - daml-stdlib
+  - daml-script
+  - ../subscription-protocol/.dar

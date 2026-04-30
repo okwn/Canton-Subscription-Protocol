@@ -1,0 +1,23 @@
+{
+  "name": "@canton/config",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tsconfig/*": "./src/tsconfig/*",
+    "./eslint": "./src/eslint/index.mjs",
+    "./prettier": "./src/prettier.config.mjs"
+  },
+  "devDependencies": {
+    "@typescript-eslint/eslint-plugin": "^8.0.0",
+    "@typescript-eslint/parser": "^8.0.0",
+    "eslint": "^9.0.0",
+    "eslint-config-prettier": "^9.0.0",
+    "eslint-plugin-import": "^2.30.0",
+    "eslint-plugin-unicorn": "^56.0.0",
+    "prettier": "^3.3.0",
+    "typescript": "^5.7.0"
+  }
+}

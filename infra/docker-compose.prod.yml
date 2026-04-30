@@ -1,0 +1,75 @@
+version: '3.9'
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: canton
+      POSTGRES_USER: ${POSTGRES_USER:-canton}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "5432:5432"
+    volumes:
+      - canton_prod_db:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-canton}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: ..
+      dockerfile: Dockerfile.api
+    ports:
+      - "3001:3001"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-canton}:${POSTGRES_PASSWORD}@db:5432/canton
+      NODE_ENV: production
+      API_PORT: "3001"
+      BILLING_MODE: ${BILLING_MODE:-live-run}
+      OPERATOR_PARTY: ${OPERATOR_PARTY}
+      DSO_PARTY_ID: ${DSO_PARTY_ID}
+      CANTON_LEDGER_ID: ${CANTON_LEDGER_ID}
+      CANTON_PARTICIPANT: ${CANTON_PARTICIPANT:-default}
+      CANTON_GRPC_ADDRESS: ${CANTON_GRPC_ADDRESS}
+      UTILITY_OPERATOR_BACKEND_URL: ${UTILITY_OPERATOR_BACKEND_URL}
+      LIGHTHOUSE_API_URL: ${LIGHTHOUSE_API_URL}
+      MERCHANT_WEBHOOK_SECRET: ${MERCHANT_WEBHOOK_SECRET}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile.worker
+    ports:
+      - "3002:3002"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-canton}:${POSTGRES_PASSWORD}@db:5432/canton
+      NODE_ENV: production
+      BILLING_INTERVAL_MS: ${BILLING_INTERVAL_MS:-60000}
+      BILLING_MODE: ${BILLING_MODE:-live-run}
+      CANTON_LEDGER_ID: ${CANTON_LEDGER_ID}
+      CANTON_GRPC_ADDRESS: ${CANTON_GRPC_ADDRESS}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ..
+      dockerfile: Dockerfile.web
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: https://api.canton.example.com
+      NEXT_PUBLIC_EXPLORER_URL: ${LIGHTHOUSE_API_URL:-https://lighthouse.cantonloop.com}
+    restart: unless-stopped
+
+volumes:
+  canton_prod_db:

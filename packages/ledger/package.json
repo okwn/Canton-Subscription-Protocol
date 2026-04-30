@@ -1,0 +1,19 @@
+{
+  "name": "@canton/ledger",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./canton": "./src/canton/index.ts",
+    "./loop": "./src/loop/index.ts",
+    "./commercial": "./src/commercial/index.ts"
+  },
+  "dependencies": {
+    "@canton/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "name": "canton-subscription-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "pnpm -r build",
+    "dev": "pnpm -r --parallel dev",
+    "lint": "pnpm -r lint",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck",
+    "clean": "pnpm -r clean",
+    "db:migrate": "pnpm --filter @canton/db prisma migrate dev",
+    "db:push": "pnpm --filter @canton/db prisma db push",
+    "db:generate": "pnpm --filter @canton/db prisma generate",
+    "db:seed": "pnpm --filter @canton/db prisma db seed",
+    "db:studio": "pnpm --filter @canton/db prisma studio",
+    "docker:up": "docker compose -f infra/docker-compose.dev.yml up -d",
+    "docker:down": "docker compose -f infra/docker-compose.dev.yml down"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  },
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=9.0.0"
+  }
+}

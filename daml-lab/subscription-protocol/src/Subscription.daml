@@ -1,0 +1,262 @@
+-- Custom subscription protocol model
+-- NOT connected to the MVP wallet-critical path
+
+module Subscription where
+
+import Daml.Script
+import DA.Text (sha256)
+import DA.Time
+
+-- -----------------------------------------------------------------------
+-- Template: SubscriptionPlan
+-- Created by Merchant. Defines terms that Subscribers can accept.
+-- -----------------------------------------------------------------------
+template SubscriptionPlan
+  with
+    merchant  : Party
+    planId    : Text
+    name      : Text
+    amountSpl : Decimal
+    billingCadence : Text -- "monthly", "weekly", etc.
+    gracePeriodDays : Int
+    description : Text
+    active : Bool
+  where
+    signatory merchant
+
+    key (merchant, planId) : (Party, Text)
+    maintainer key._1
+
+    choice CreateAgreement : ContractId SubscriptionAgreement
+      with
+        subscriber : Party
+      controller merchant
+      do
+        create SubscriptionAgreement
+          with
+            plan = this
+            subscriber = subscriber
+            status = "ACTIVE"
+            startDate = getCurrentTime
+            pausedAt = None
+
+    choice Deactivate : ()
+      controller merchant
+      do
+        create this with active = False
+        return ()
+
+-- -----------------------------------------------------------------------
+-- Template: SubscriptionAgreement
+-- The core on-ledger agreement between Merchant and Subscriber.
+-- -----------------------------------------------------------------------
+template SubscriptionAgreement
+  with
+    plan      : SubscriptionPlan
+    subscriber : Party
+    status    : Text -- "ACTIVE", "GRACE_PERIOD", "PAUSED", "CANCELLED"
+    startDate : Time
+    pausedAt  : Optional Time
+  where
+    signatory subscriber
+    signatory plan.merchant
+
+    -- Composite key for deduplication
+    key (plan.merchant, subscriber, plan.planId) : (Party, Party, Text)
+    maintainer key._1
+
+    -- Merchant bills subscriber through this choice
+    choice BillSubscriber : ContractId BillCycle
+      with
+        cycleId   : Text
+        amountDue : Decimal
+        invoiceId : Text
+      controller plan.merchant
+      let
+        dueDate = getCurrentTime
+      do
+        create BillCycle
+          with
+            agreement = self
+            cycleId = cycleId
+            amountDue = amountDue
+            invoiceId = invoiceId
+            status = "DUE"
+            dueDate = dueDate
+            attempts = []
+
+    -- Subscriber pauses their subscription
+    choice Pause : ContractId SubscriptionAgreement
+      controller subscriber
+      do
+        create SubscriptionAgreement
+          with
+            plan = plan
+            subscriber = subscriber
+            status = "PAUSED"
+            startDate = startDate
+            pausedAt = Some (getCurrentTime)
+
+    -- Subscriber resumes from pause
+    choice Resume : ContractId SubscriptionAgreement
+      controller subscriber
+      do
+        create SubscriptionAgreement
+          with
+            plan = plan
+            subscriber = subscriber
+            status = "ACTIVE"
+            startDate = startDate
+            pausedAt = None
+
+    -- Either party cancels
+    choice Cancel : ContractId CancellationRecord
+      with
+        reason : Text
+      controller subscriber, plan.merchant
+      do
+        create CancellationRecord
+          with
+            agreement = self
+            cancelledAt = getCurrentTime
+            reason = reason
+
+-- -----------------------------------------------------------------------
+-- Template: BillCycle
+-- Represents a single billing period. Tracks retry attempts on-ledger.
+-- -----------------------------------------------------------------------
+template BillCycle
+  with
+    agreement  : SubscriptionAgreement
+    cycleId   : Text
+    amountDue : Decimal
+    invoiceId : Text
+    status    : Text -- "DUE", "PAID", "FAILED"
+    dueDate   : Time
+    attempts  : [BillingAttempt]
+  where
+    signatory agreement.subscriber
+    signatory agreement.plan.merchant
+
+    key (agreement.plan.merchant, agreement.subscriber, cycleId) : (Party, Party, Text)
+    maintainer key._1
+
+    -- Record a billing attempt (for retry tracking)
+    choice RecordAttempt : ContractId BillCycle
+      with
+        attemptId   : Text
+        attemptTime : Time
+        result      : Text -- "SUCCESS", "RETRYABLE_FAILURE", "PERMANENT_FAILURE"
+        errorCode   : Optional Text
+      controller agreement.plan.merchant
+      do
+        let
+          newAttempt = BillingAttempt
+            with
+              attemptId = attemptId
+              attemptTime = attemptTime
+              result = result
+              errorCode = errorCode
+        create BillCycle
+          with
+            agreement = agreement
+            cycleId = cycleId
+            amountDue = amountDue
+            invoiceId = invoiceId
+            status = if result == "SUCCESS" then "PAID" else status
+            dueDate = dueDate
+            attempts = attempts ++ [newAttempt]
+
+    choice MarkPaid : ContractId BillCycle
+      controller agreement.plan.merchant
+      do
+        create BillCycle
+          with
+            agreement = agreement
+            cycleId = cycleId
+            amountDue = amountDue
+            invoiceId = invoiceId
+            status = "PAID"
+            dueDate = dueDate
+            attempts = attempts
+
+    choice MarkFailed : ContractId BillCycle
+      controller agreement.plan.merchant
+      do
+        create BillCycle
+          with
+            agreement = agreement
+            cycleId = cycleId
+            amountDue = amountDue
+            invoiceId = invoiceId
+            status = "FAILED"
+            dueDate = dueDate
+            attempts = attempts
+
+-- -----------------------------------------------------------------------
+-- Template: RetryState
+-- Tracks retry scheduling on-ledger (exponential backoff semantics)
+-- -----------------------------------------------------------------------
+template RetryState
+  with
+    billCycle       : ContractId BillCycle
+    attemptNumber   : Int
+    nextRetryAt     : Time
+    maxAttempts     : Int
+    backoffSchedule : [Int] -- delays in seconds: [60, 300, 1800]
+  where
+    signatory agreement.plan.merchant
+      where
+        agreement = case (decodeContractId billCycle) of
+          (c, _) -> c
+
+    choice ScheduleRetry : Optional (ContractId RetryState)
+      with
+        newAttemptNumber : Int
+      controller agreement.plan.merchant
+      let
+        delaySeconds = case backoffSchedule of
+          (d :: _) -> d
+          _ -> 0
+        nextTime = timeadd (getCurrentTime) (seconds delaySeconds)
+      do
+        if newAttemptNumber >= maxAttempts
+          then return None
+          else
+            create RetryState
+              with
+                billCycle = billCycle
+                attemptNumber = newAttemptNumber
+                nextRetryAt = nextTime
+                maxAttempts = maxAttempts
+                backoffSchedule = drop 1 backoffSchedule
+
+-- -----------------------------------------------------------------------
+-- Template: CancellationRecord
+-- Immutable audit record of a cancelled agreement.
+-- -----------------------------------------------------------------------
+template CancellationRecord
+  with
+    agreement   : SubscriptionAgreement
+    cancelledAt : Time
+    reason      : Text
+  where
+    signatory agreement.subscriber
+    signatory agreement.plan.merchant
+
+-- -----------------------------------------------------------------------
+-- Supporting types
+-- -----------------------------------------------------------------------
+data BillingAttempt = BillingAttempt
+  with
+    attemptId   : Text
+    attemptTime : Time
+    result      : Text
+    errorCode   : Optional Text
+  deriving (Eq, Show)
+
+-- -----------------------------------------------------------------------
+-- Helper to derive deterministic invoice ID from agreement + cycle
+-- -----------------------------------------------------------------------
+deriveInvoiceId : SubscriptionAgreement -> Text -> Text
+deriveInvoiceId agreement cycleId = sha256 (agreement.plan.merchant <> agreement.subscriber <> agreement.plan.planId <> cycleId)

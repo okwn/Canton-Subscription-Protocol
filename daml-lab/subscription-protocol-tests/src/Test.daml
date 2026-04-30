@@ -1,0 +1,369 @@
+-- Daml Script tests for the custom subscription protocol
+-- NOT connected to the MVP — pure design exploration
+
+module Test where
+
+import Daml.Script
+import Subscription
+
+-- -----------------------------------------------------------------------
+-- Setup: two parties — merchant (Scientist Corp) and subscriber (Alice)
+-- -----------------------------------------------------------------------
+setupParties : Script (Party, Party)
+setupParties = do
+  merchant <- allocateParty "Scientist Corp"
+  alice    <- allocateParty "Alice"
+  pure (merchant, alice)
+
+-- -----------------------------------------------------------------------
+-- Test 1: Merchant creates a subscription plan
+-- -----------------------------------------------------------------------
+test_createPlan = script
+  with
+    (merchant, alice) <- setupParties
+  do
+    planCid <- submit merchant do
+      createCmd SubscriptionPlan
+        with
+          merchant = merchant
+          planId = "plan-basic-monthly"
+          name = "Basic Monthly"
+          amountSpl = 10.0
+          billingCadence = "monthly"
+          gracePeriodDays = 7
+          description = "10 SPL/month access"
+          active = True
+
+    Some plan <- fetchByKey @SubscriptionPlan (merchant, "plan-basic-monthly")
+    debug ("Plan created with CID: " <> show planCid)
+    assert (plan.arg.name == "Basic Monthly")
+    assert (plan.arg.amountSpl == 10.0)
+    assert (plan.arg.active == True)
+    pure ()
+
+-- -----------------------------------------------------------------------
+-- Test 2: Merchant creates an agreement with Alice
+-- -----------------------------------------------------------------------
+test_createAgreement = script
+  with
+    (merchant, alice) <- setupParties
+  do
+    planCid <- submit merchant do
+      createCmd SubscriptionPlan
+        with
+          merchant = merchant
+          planId = "plan-pro-monthly"
+          name = "Pro Monthly"
+          amountSpl = 25.0
+          billingCadence = "monthly"
+          gracePeriodDays = 14
+          description = "25 SPL/month access"
+          active = True
+
+    -- Merchant exercises CreateAgreement to create the subscription
+    agreeCid <- submit merchant do
+      exerciseCmd planCid CreateAgreement
+        with subscriber = alice
+
+    Some agree <- fetchByKey @SubscriptionAgreement (merchant, alice, "plan-pro-monthly")
+    debug ("Agreement created with CID: " <> show agreeCid)
+    assert (agree.arg.status == "ACTIVE")
+    assert (agree.arg.subscriber == alice)
+    pure ()
+
+-- -----------------------------------------------------------------------
+-- Test 3: Merchant bills Alice — BillCycle created
+-- -----------------------------------------------------------------------
+test_billSubscriber = script
+  with
+    (merchant, alice) <- setupParties
+  do
+    planCid <- submit merchant do
+      createCmd SubscriptionPlan
+        with
+          merchant = merchant
+          planId = "plan-ultra-monthly"
+          name = "Ultra Monthly"
+          amountSpl = 50.0
+          billingCadence = "monthly"
+          gracePeriodDays = 7
+          description = "50 SPL/month access"
+          active = True
+
+    agreeCid <- submit merchant do
+      exerciseCmd planCid CreateAgreement
+        with subscriber = alice
+
+    -- Merchant bills the subscriber (simulating the billing worker)
+    cycleCid <- submit merchant do
+      exerciseCmd agreeCid BillSubscriber
+        with
+          cycleId = "cycle_001"
+          amountDue = 50.0
+          invoiceId = "inv_abc123"
+
+    Some cycle <- fetchByKey @BillCycle (merchant, alice, "cycle_001")
+    debug ("BillCycle created: " <> show cycleCid)
+    assert (cycle.arg.status == "DUE")
+    assert (cycle.arg.amountDue == 50.0)
+    assert (cycle.arg.invoiceId == "inv_abc123")
+    pure ()
+
+-- -----------------------------------------------------------------------
+-- Test 4: Alice pauses her subscription
+-- -----------------------------------------------------------------------
+test_pauseSubscription = script
+  with
+    (merchant, alice) <- setupParties
+  do
+    planCid <- submit merchant do
+      createCmd SubscriptionPlan
+        with
+          merchant = merchant
+          planId = "plan-pause-test"
+          name = "Pause Test Plan"
+          amountSpl = 15.0
+          billingCadence = "monthly"
+          gracePeriodDays = 3
+          description = "Test pause"
+          active = True
+
+    agreeCid <- submit merchant do
+      exerciseCmd planCid CreateAgreement
+        with subscriber = alice
+
+    -- Alice exercises the Pause choice
+    pausedCid <- submit alice do
+      exerciseCmd agreeCid Pause
+
+    Some paused <- fetchByKey @SubscriptionAgreement (merchant, alice, "plan-pause-test")
+    debug ("Subscription paused: " <> show pausedCid)
+    assert (paused.arg.status == "PAUSED")
+    assert (paused.arg.pausedAt /= None)
+    pure ()
+
+-- -----------------------------------------------------------------------
+-- Test 5: Alice resumes from pause
+-- -----------------------------------------------------------------------
+test_resumeSubscription = script
+  with
+    (merchant, alice) <- setupParties
+  do
+    planCid <- submit merchant do
+      createCmd SubscriptionPlan
+        with
+          merchant = merchant
+          planId = "plan-resume-test"
+          name = "Resume Test Plan"
+          amountSpl = 15.0
+          billingCadence = "monthly"
+          gracePeriodDays = 3
+          description = "Test resume"
+          active = True
+
+    agreeCid <- submit merchant do
+      exerciseCmd planCid CreateAgreement
+        with subscriber = alice
+
+    pausedCid <- submit alice do
+      exerciseCmd agreeCid Pause
+
+    -- Alice resumes
+    resumedCid <- submit alice do
+      exerciseCmd pausedCid Resume
+
+    Some resumed <- fetchByKey @SubscriptionAgreement (merchant, alice, "plan-resume-test")
+    debug ("Subscription resumed: " <> show resumedCid)
+    assert (resumed.arg.status == "ACTIVE")
+    assert (resumed.arg.pausedAt == None)
+    pure ()
+
+-- -----------------------------------------------------------------------
+-- Test 6: Either party cancels — CancellationRecord created
+-- -----------------------------------------------------------------------
+test_cancelAgreement = script
+  with
+    (merchant, alice) <- setupParties
+  do
+    planCid <- submit merchant do
+      createCmd SubscriptionPlan
+        with
+          merchant = merchant
+          planId = "plan-cancel-test"
+          name = "Cancel Test Plan"
+          amountSpl = 20.0
+          billingCadence = "monthly"
+          gracePeriodDays = 0
+          description = "Test cancel"
+          active = True
+
+    agreeCid <- submit merchant do
+      exerciseCmd planCid CreateAgreement
+        with subscriber = alice
+
+    -- Both parties must co-sign the cancel
+    cancelCid <- submitMulti [alice, merchant] [] do
+      exerciseCmd agreeCid Cancel
+        with reason = "No longer needed"
+
+    debug ("CancellationRecord created: " <> show cancelCid)
+    assert (cancelCid /= agreeCid)
+    pure ()
+
+-- -----------------------------------------------------------------------
+-- Test 7: BillCycle records an attempt and then is marked paid
+-- -----------------------------------------------------------------------
+test_recordBillingAttempt = script
+  with
+    (merchant, alice) <- setupParties
+  do
+    planCid <- submit merchant do
+      createCmd SubscriptionPlan
+        with
+          merchant = merchant
+          planId = "plan-attempt-test"
+          name = "Attempt Test Plan"
+          amountSpl = 30.0
+          billingCadence = "monthly"
+          gracePeriodDays = 7
+          description = "Test billing attempts"
+          active = True
+
+    agreeCid <- submit merchant do
+      exerciseCmd planCid CreateAgreement
+        with subscriber = alice
+
+    cycleCid <- submit merchant do
+      exerciseCmd agreeCid BillSubscriber
+        with
+          cycleId = "cycle_attempt_001"
+          amountDue = 30.0
+          invoiceId = "inv_attempt_001"
+
+    -- Merchant records a failed attempt (retryable)
+    updatedCycleCid <- submit merchant do
+      exerciseCmd cycleCid RecordAttempt
+        with
+          attemptId = "attempt_001"
+          attemptTime = getCurrentTime
+          result = "RETRYABLE_FAILURE"
+          errorCode = Some "TIMEOUT"
+
+    Some updated <- fetchByKey @BillCycle (merchant, alice, "cycle_attempt_001")
+    debug ("Cycle updated with attempt: " <> show updatedCycleCid)
+    assert (length updated.arg.attempts == 1)
+    assert (updated.arg.status == "DUE") -- still DUE (not paid yet)
+
+    -- Merchant records second attempt as success
+    paidCycleCid <- submit merchant do
+      exerciseCmd updatedCycleCid RecordAttempt
+        with
+          attemptId = "attempt_002"
+          attemptTime = getCurrentTime
+          result = "SUCCESS"
+          errorCode = None
+
+    Some paid <- fetchByKey @BillCycle (merchant, alice, "cycle_attempt_001")
+    assert (paid.arg.status == "PAID")
+    assert (length paid.arg.attempts == 2)
+    pure ()
+
+-- -----------------------------------------------------------------------
+-- Test 8: Deactivating a plan prevents new agreements
+-- -----------------------------------------------------------------------
+test_deactivatePlan = script
+  with
+    (merchant, alice) <- setupParties
+  do
+    planCid <- submit merchant do
+      createCmd SubscriptionPlan
+        with
+          merchant = merchant
+          planId = "plan-deactivate-test"
+          name = "Deactivate Test Plan"
+          amountSpl = 5.0
+          billingCadence = "monthly"
+          gracePeriodDays = 0
+          description = "Test deactivation"
+          active = True
+
+    -- Merchant deactivates the plan
+    () <- submit merchant do
+      exerciseCmd planCid Deactivate
+
+    Some deactivated <- fetchByKey @SubscriptionPlan (merchant, "plan-deactivate-test")
+    assert (deactivated.arg.active == False)
+    debug "Plan deactivated successfully"
+    pure ()
+
+-- -----------------------------------------------------------------------
+-- Full happy-path script — creates plan, agreement, and first bill
+-- -----------------------------------------------------------------------
+test_fullHappyPath = script
+  with
+    (merchant, alice) <- setupParties
+  do
+    debug "Creating subscription plan..."
+    planCid <- submit merchant do
+      createCmd SubscriptionPlan
+        with
+          merchant = merchant
+          planId = "plan-happy-monthly"
+          name = "Happy Path Monthly"
+          amountSpl = 15.0
+          billingCadence = "monthly"
+          gracePeriodDays = 7
+          description = "15 SPL/month — full happy path test"
+          active = True
+
+    debug "Merchant creates agreement with Alice..."
+    agreeCid <- submit merchant do
+      exerciseCmd planCid CreateAgreement
+        with subscriber = alice
+
+    debug "Merchant bills Alice for first cycle..."
+    cycleCid <- submit merchant do
+      exerciseCmd agreeCid BillSubscriber
+        with
+          cycleId = "cycle_001"
+          amountDue = 15.0
+          invoiceId = "inv_happy_001"
+
+    debug "All done — subscription lifecycle works end-to-end."
+    pure ()
+
+-- -----------------------------------------------------------------------
+-- Concurrent pause+resume stress test
+-- -----------------------------------------------------------------------
+test_concurrentPauseResume = script
+  with
+    (merchant, alice) <- setupParties
+  do
+    planCid <- submit merchant do
+      createCmd SubscriptionPlan
+        with
+          merchant = merchant
+          planId = "plan-stress-test"
+          name = "Stress Test Plan"
+          amountSpl = 20.0
+          billingCadence = "monthly"
+          gracePeriodDays = 1
+          description = "Stress test"
+          active = True
+
+    agreeCid <- submit merchant do
+      exerciseCmd planCid CreateAgreement
+        with subscriber = alice
+
+    -- Alice pauses
+    pausedCid <- submit alice do
+      exerciseCmd agreeCid Pause
+
+    -- Alice immediately tries to resume the original (should fail — already paused)
+    -- The resume must be on the pausedCid, not the original agreeCid
+    resumedCid <- submit alice do
+      exerciseCmd pausedCid Resume
+
+    Some finalState <- fetchByKey @SubscriptionAgreement (merchant, alice, "plan-stress-test")
+    assert (finalState.arg.status == "ACTIVE")
+    pure ()

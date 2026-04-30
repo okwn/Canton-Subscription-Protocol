@@ -1,0 +1,723 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// MERCHANT & OPERATOR
+// ============================================
+
+/// Merchant represents an operator who creates subscription plans and bills subscribers.
+/// Corresponds to the "operator" party in Commercial Agreement.
+model Merchant {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  /// Display name for the merchant
+  name String @db.VarChar(255)
+
+  /// Merchant's Canton party identifier (operator party)
+  partyId String @unique @map("party_id") @db.VarChar(255)
+
+  /// Merchant's email for notifications
+  email String @unique @db.VarChar(255)
+
+  /// Merchant's status - state machine
+  status MerchantStatus @default(ACTIVE)
+
+  /// API key for merchant authentication (hashed)
+  apiKeyHash String? @map("api_key_hash") @db.VarChar(255)
+
+  /// Default wallet for receiving payments
+  walletId String? @map("wallet_id") @db.VarChar(255)
+
+  // Relations
+  wallet       MerchantWallet?
+  plans        SubscriptionPlan[]
+  checkoutLinks CheckoutLink[]
+  agreements    SubscriptionAgreement[]  @relation("MerchantAgreements")
+  webhookEndpoints WebhookEndpoint[]
+  auditLogs    AuditLog[]
+
+  @@index([partyId])
+  @@index([status])
+  @@map("merchants")
+}
+
+enum MerchantStatus {
+  ACTIVE
+  SUSPENDED
+  DEACTIVATED
+}
+
+/// Merchant's wallet on the Canton ledger
+model MerchantWallet {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  merchantId String @unique @map("merchant_id")
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  /// Canton contract ID for the wallet
+  contractId String @unique @map("contract_id") @db.VarChar(255)
+
+  /// Wallet party on ledger
+  partyId String @map("party_id") @db.VarChar(255)
+
+  /// Current balance in SPL
+  balanceSpl Decimal @default(0) @db.Decimal(18, 8)
+
+  /// Ledger network (devnet, testnet, mainnet)
+  ledgerNetwork LedgerNetwork @default(DEVNET)
+
+  /// Idempotency key for wallet creation
+  idempotencyKey String @unique @map("idempotency_key") @db.VarChar(255)
+
+  @@index([merchantId])
+  @@map("merchant_wallets")
+}
+
+// ============================================
+// SUBSCRIPTION PLANS
+// ============================================
+
+/// Subscription plan created by a merchant
+model SubscriptionPlan {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  merchantId String @map("merchant_id")
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  name        String   @db.VarChar(100)
+  description String?  @db.VarChar(500)
+  slug        String   @unique @db.VarChar(100)
+
+  /// Monthly fee in SPL (smallest unit)
+  monthlyFeeSpl Decimal @map("monthly_fee_spl") @db.Decimal(18, 8)
+
+  /// Minimum initial deposit required
+  minimumDepositSpl Decimal @default(0) @map("minimum_deposit_spl") @db.Decimal(18, 8)
+
+  /// Billing period in days
+  billingPeriodDays Int @default(30) @map("billing_period_days")
+
+  /// Grace period in days after failed billing
+  gracePeriodDays Int @default(7) @map("grace_period_days")
+
+  /// Maximum retry attempts per billing cycle
+  maxRetryAttempts Int @default(3) @map("max_retry_attempts")
+
+  /// Plan status - state machine
+  status PlanStatus @default(ACTIVE)
+
+  /// Idempotency key for plan creation
+  idempotencyKey String @unique @map("idempotency_key") @db.VarChar(255)
+
+  // Relations
+  checkoutLinks CheckoutLink[]
+  agreements    SubscriptionAgreement[]
+
+  @@index([merchantId])
+  @@index([status])
+  @@index([slug])
+  @@map("subscription_plans")
+}
+
+enum PlanStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+// ============================================
+// CHECKOUT LINKS
+// ============================================
+
+/// Checkout link for a subscription plan
+model CheckoutLink {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  merchantId String @map("merchant_id")
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  planId String @map("plan_id")
+  plan   SubscriptionPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  /// Public URL slug
+  slug        String @unique @db.VarChar(100)
+  description String? @db.VarChar(255)
+
+  /// Whether the link is active
+  isActive Boolean @default(true) @map("is_active")
+
+  /// Optional custom initial deposit amount (null = use plan minimum)
+  customDepositSpl Decimal? @map("custom_deposit_spl") @db.Decimal(18, 8)
+
+  /// Number of times this link was visited
+  visitCount Int @default(0) @map("visit_count")
+
+  /// Number of successful subscriptions from this link
+  subscriptionCount Int @default(0) @map("subscription_count")
+
+  /// Idempotency key
+  idempotencyKey String @unique @map("idempotency_key") @db.VarChar(255)
+
+  // Relations
+  agreements SubscriptionAgreement[]
+
+  @@index([merchantId])
+  @@index([planId])
+  @@index([isActive])
+  @@map("checkout_links")
+}
+
+// ============================================
+// SUBSCRIBERS & USER PARTIES
+// ============================================
+
+/// Subscriber represents an end user who subscribes to plans.
+/// Corresponds to the "subscriber" party in Commercial Agreement.
+model Subscriber {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  /// Subscriber's Canton party identifier
+  partyId String @unique @map("party_id") @db.VarChar(255)
+
+  /// Loop Wallet user ID (if applicable)
+  loopUserId String? @map("loop_user_id") @db.VarChar(255)
+
+  /// Subscriber's email
+  email String? @db.VarChar(255)
+
+  /// Subscriber's status - state machine
+  status SubscriberStatus @default(ACTIVE)
+
+  /// Idempotency key for subscriber creation
+  idempotencyKey String @unique @map("idempotency_key") @db.VarChar(255)
+
+  // Relations
+  wallet    SubscriberWallet?
+  agreements SubscriptionAgreement[]
+  topupAlerts TopupAlert[]
+
+  @@index([partyId])
+  @@index([status])
+  @@map("subscribers")
+}
+
+enum SubscriberStatus {
+  ACTIVE
+  SUSPENDED
+  CANCELLED
+}
+
+/// Subscriber's wallet on the Canton ledger
+model SubscriberWallet {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  subscriberId String @unique @map("subscriber_id")
+  subscriber   Subscriber @relation(fields: [subscriberId], references: [id], onDelete: Cascade)
+
+  /// Canton contract ID for the wallet
+  contractId String @unique @map("contract_id") @db.VarChar(255)
+
+  /// TopUpState contract ID (for auto topup configuration)
+  topupContractId String? @map("topup_contract_id") @db.VarChar(255)
+
+  /// Wallet party on ledger
+  partyId String @map("party_id") @db.VarChar(255)
+
+  /// Current balance in SPL
+  balanceSpl Decimal @default(0) @db.Decimal(18, 8)
+
+  /// Ledger network
+  ledgerNetwork LedgerNetwork @default(DEVNET)
+
+  /// Auto topup enabled
+  autoTopupEnabled Boolean @default(false) @map("auto_topup_enabled")
+
+  /// Auto topup threshold (minimum balance triggers topup)
+  autoTopupThresholdSpl Decimal? @map("auto_topup_threshold_spl") @db.Decimal(18, 8)
+
+  /// Auto topup amount
+  autoTopupAmountSpl Decimal? @map("auto_topup_amount_spl") @db.Decimal(18, 8)
+
+  /// Idempotency key for wallet creation
+  idempotencyKey String @unique @map("idempotency_key") @db.VarChar(255)
+
+  @@index([subscriberId])
+  @@map("subscriber_wallets")
+}
+
+// ============================================
+// SUBSCRIPTION AGREEMENTS
+// ============================================
+
+/// Active subscription agreement between merchant and subscriber
+model SubscriptionAgreement {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  merchantId String @map("merchant_id")
+  merchant   Merchant @relation("MerchantAgreements", fields: [merchantId], references: [id])
+
+  subscriberId String @map("subscriber_id")
+  subscriber   Subscriber @relation(fields: [subscriberId], references: [id])
+
+  planId String @map("plan_id")
+  plan   SubscriptionPlan @relation(fields: [planId], references: [id])
+
+  checkoutLinkId String? @map("checkout_link_id")
+  checkoutLink   CheckoutLink? @relation(fields: [checkoutLinkId], references: [id])
+
+  /// Canton contract ID for CommercialAgreement
+  ledgerContractId String? @unique @map("ledger_contract_id") @db.VarChar(255)
+
+  /// Canton contract ID for CommercialAgreementOffer
+  ledgerOfferContractId String? @unique @map("ledger_offer_contract_id") @db.VarChar(255)
+
+  /// DAR package name for the commercial agreement
+  ledgerPackageName String @default("utility-commercial") @map("ledger_package_name")
+
+  /// Template name on ledger
+  ledgerTemplateName String @default("CommercialAgreement") @map("ledger_template_name")
+
+  /// Agreement status - state machine
+  status AgreementStatus @default(PENDING)
+
+  /// Subscription start date
+  startedAt DateTime? @map("started_at")
+
+  /// Current period start
+  currentPeriodStart DateTime? @map("current_period_start")
+
+  /// Current period end
+  currentPeriodEnd DateTime? @map("current_period_end")
+
+  /// Next scheduled billing date
+  nextBillingAt DateTime? @map("next_billing_at")
+
+  /// Last successfully billed date
+  lastBilledAt DateTime? @map("last_billed_at")
+
+  /// Current balance in SPL (cached from ledger)
+  balanceSpl Decimal @default(0) @map("balance_spl") @db.Decimal(18, 8)
+
+  /// Total amount billed historically
+  totalBilledSpl Decimal @default(0) @map("total_billed_spl") @db.Decimal(18, 8)
+
+  /// Cancelled at (for state machine)
+  cancelledAt DateTime? @map("cancelled_at")
+
+  /// Cancellation reason
+  cancellationReason String? @map("cancellation_reason") @db.VarChar(500)
+
+  /// Idempotency key for agreement creation
+  idempotencyKey String @unique @map("idempotency_key") @db.VarChar(255)
+
+  // Relations
+  billingCycles BillingCycle[]
+
+  @@index([merchantId])
+  @@index([subscriberId])
+  @@index([planId])
+  @@index([status])
+  @@index([ledgerContractId])
+  @@index([nextBillingAt])
+  @@map("subscription_agreements")
+}
+
+enum AgreementStatus {
+  /// Agreement offer created but not yet accepted
+  PENDING
+
+  /// Active and billing
+  ACTIVE
+
+  /// In grace period after failed billing
+  GRACE_PERIOD
+
+  /// Manually paused by subscriber
+  PAUSED
+
+  /// Cancelled by subscriber or merchant
+  CANCELLED
+
+  /// Failed permanently after max retries
+  FAILED
+}
+
+// ============================================
+// BILLING CYCLES
+// ============================================
+
+/// Represents a billing period and its attempts
+model BillingCycle {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  agreementId String @map("agreement_id")
+  agreement   SubscriptionAgreement @relation(fields: [agreementId], references: [id], onDelete: Cascade)
+
+  /// Period this cycle belongs to
+  periodStart DateTime @map("period_start")
+  periodEnd   DateTime @map("period_end")
+
+  /// Scheduled billing date
+  scheduledAt DateTime @map("scheduled_at")
+
+  /// Amount expected to be billed in SPL
+  amountSpl Decimal @map("amount_spl") @db.Decimal(18, 8)
+
+  /// Number of attempts made
+  attemptCount Int @default(0) @map("attempt_count")
+
+  /// Successful amount billed
+  billedAmountSpl Decimal? @map("billed_amount_spl") @db.Decimal(18, 8)
+
+  /// Whether this cycle is closed
+  isClosed Boolean @default(false) @map("is_closed")
+
+  /// Idempotency key (agreementId + periodStart)
+  idempotencyKey String @unique @map("idempotency_key") @db.VarChar(255)
+
+  // Relations
+  attempts BillingAttempt[]
+
+  @@index([agreementId])
+  @@index([periodStart])
+  @@index([scheduledAt])
+  @@index([isClosed])
+  @@map("billing_cycles")
+}
+
+// ============================================
+// BILLING ATTEMPTS
+// ============================================
+
+/// Individual billing attempt within a cycle
+model BillingAttempt {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+
+  cycleId String @map("cycle_id")
+  cycle   BillingCycle @relation(fields: [cycleId], references: [id], onDelete: Cascade)
+
+  /// Attempt number within the cycle (1, 2, 3...)
+  attemptNumber Int @map("attempt_number")
+
+  /// Status of this attempt
+  status BillingAttemptStatus @default(PENDING)
+
+  /// Amount attempted in SPL
+  amountSpl Decimal @map("amount_spl") @db.Decimal(18, 8)
+
+  /// Canton contract ID for the invoice
+  ledgerInvoiceContractId String? @map("ledger_invoice_contract_id") @db.VarChar(255)
+
+  /// Canton contract ID for the settlement
+  ledgerSettlementContractId String? @map("ledger_settlement_contract_id") @db.VarChar(255)
+
+  /// Canton transaction hash for submission
+  ledgerTxHash String? @map("ledger_tx_hash") @db.VarChar(255)
+
+  /// Error message if failed
+  errorMessage String? @map("error_message") @db.VarChar(500)
+
+  /// When the attempt was processed
+  processedAt DateTime? @map("processed_at")
+
+  /// Idempotency key (cycleId + attemptNumber)
+  idempotencyKey String @unique @map("idempotency_key") @db.VarChar(255)
+
+  @@index([cycleId])
+  @@index([status])
+  @@map("billing_attempts")
+}
+
+enum BillingAttemptStatus {
+  /// Invoice created on ledger
+  PENDING
+
+  /// Settlement submitted to ledger
+  SUBMITTED
+
+  /// Successfully settled on ledger
+  SETTLED
+
+  /// Settlement failed
+  FAILED
+
+  /// No balance to charge
+  INSUFFICIENT_BALANCE
+}
+
+// ============================================
+// LEDGER EVENTS
+// ============================================
+
+/// Tracks ledger events for audit and sync
+model LedgerEvent {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+
+  /// Event ID from Canton
+  eventId String @unique @map("event_id") @db.VarChar(255)
+
+  /// Transaction hash
+  txHash String @map("tx_hash") @db.VarChar(255)
+
+  /// Contract ID this event relates to
+  contractId String? @map("contract_id") @db.VarChar(255)
+
+  /// Template name
+  templateName String @map("template_name") @db.VarChar(255)
+
+  /// DAR package name
+  packageName String @map("package_name") @db.VarChar(255)
+
+  /// Event type
+  eventType LedgerEventType @map("event_type")
+
+  /// Party this event belongs to
+  partyId String @map("party_id") @db.VarChar(255)
+
+  /// Whether this event is processed
+  isProcessed Boolean @default(false) @map("is_processed")
+
+  /// Processed at timestamp
+  processedAt DateTime? @map("processed_at")
+
+  /// Raw event payload (JSON)
+  payload Json
+
+  /// Idempotency key (eventId)
+  idempotencyKey String @unique @map("idempotency_key") @db.VarChar(255)
+
+  @@index([contractId])
+  @@index([txHash])
+  @@index([templateName])
+  @@index([partyId])
+  @@index([isProcessed])
+  @@index([createdAt])
+  @@map("ledger_events")
+}
+
+enum LedgerEventType {
+  CONTRACT_CREATED
+  CONTRACT_EXERCISED
+  CONTRACT_ARCHIVED
+  TRANSACTION_SUBMITTED
+  TRANSACTION_COMMITTED
+}
+
+// ============================================
+// TOPUP ALERTS
+// ============================================
+
+/// Alerts sent when subscriber balance is low
+model TopupAlert {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+
+  subscriberId String @map("subscriber_id")
+  subscriber   Subscriber @relation(fields: [subscriberId], references: [id], onDelete: Cascade)
+
+  /// Alert type
+  type TopupAlertType @map("alert_type")
+
+  /// Balance at time of alert
+  balanceSpl Decimal @map("balance_spl") @db.Decimal(18, 8)
+
+  /// Threshold that triggered this alert
+  thresholdSpl Decimal @map("threshold_spl") @db.Decimal(18, 8)
+
+  /// Whether the alert was acknowledged
+  isAcknowledged Boolean @default(false) @map("is_acknowledged")
+
+  /// Acknowledged at
+  acknowledgedAt DateTime? @map("acknowledged_at")
+
+  /// Sent via (for future multi-channel)
+  channel String? @db.VarChar(50)
+
+  /// Idempotency key
+  idempotencyKey String @unique @map("idempotency_key") @db.VarChar(255)
+
+  @@index([subscriberId])
+  @@index([type])
+  @@index([isAcknowledged])
+  @@map("topup_alerts")
+}
+
+enum TopupAlertType {
+  LOW_BALANCE
+  GRACE_PERIOD_STARTED
+  FINAL_WARNING
+}
+
+// ============================================
+// WEBHOOKS
+// ============================================
+
+/// Webhook endpoints for merchant notifications
+model WebhookEndpoint {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  merchantId String @map("merchant_id")
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  url String @db.VarChar(500)
+
+  /// Events to subscribe to
+  events WebhookEvent[]
+
+  /// Secret for HMAC signature
+  secret String @db.VarChar(255)
+
+  /// Whether active
+  isActive Boolean @default(true) @map("is_active")
+
+  /// Last successful delivery
+  lastDeliveryAt DateTime? @map("last_delivery_at")
+
+  /// Last delivery error
+  lastError String? @map("last_error") @db.VarChar(500)
+
+  /// Delivery failures since last success
+  failureCount Int @default(0) @map("failure_count")
+
+  /// deliveries for this endpoint
+  deliveries WebhookDelivery[]
+
+  @@index([merchantId])
+  @@map("webhook_endpoints")
+}
+
+/// Per-delivery log entry for webhook audit trail
+model WebhookDelivery {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+
+  endpointId String @map("endpoint_id")
+  endpoint   WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+
+  /// Canton delivery ID
+  deliveryId String @map("delivery_id") @db.VarChar(255)
+
+  /// Event type delivered
+  eventType String @map("event_type") @db.VarChar(100)
+
+  /// HTTP response code if received
+  statusCode Int? @map("status_code")
+
+  /// Whether the delivery succeeded (2xx)
+  success Boolean @map("success")
+
+  /// Error message if failed
+  errorMessage String? @map("error_message") @db.VarChar(500)
+
+  /// Duration in ms
+  durationMs Int? @map("duration_ms")
+
+  /// Delivery attempt number (for retries)
+  attemptNumber Int @default(1) @map("attempt_number")
+
+  @@index([endpointId])
+  @@index([deliveryId])
+  @@index([createdAt])
+  @@map("webhook_deliveries")
+}
+
+enum WebhookEvent {
+  SUBSCRIPTION_CREATED
+  SUBSCRIPTION_CANCELLED
+  BILLING_SUCCESS
+  BILLING_FAILED
+  TOPUP_RECEIVED
+}
+
+// ============================================
+// AUDIT LOG
+// ============================================
+
+/// Audit log for merchant actions
+model AuditLog {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+
+  merchantId String @map("merchant_id")
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  /// Action performed
+  action AuditAction @map("audit_action")
+
+  /// Entity type
+  entityType String @map("entity_type") @db.VarChar(100)
+
+  /// Entity ID
+  entityId String? @map("entity_id") @db.VarChar(255)
+
+  /// IP address of requester
+  ipAddress String? @map("ip_address") @db.VarChar(45)
+
+  /// Request ID for tracing
+  requestId String? @map("request_id") @db.VarChar(255)
+
+  /// Additional metadata
+  metadata Json?
+
+  /// Idempotency key
+  idempotencyKey String? @unique @map("idempotency_key") @db.VarChar(255)
+
+  @@index([merchantId])
+  @@index([action])
+  @@index([entityType])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+enum AuditAction {
+  PLAN_CREATED
+  PLAN_UPDATED
+  PLAN_ARCHIVED
+  CHECKOUT_LINK_CREATED
+  CHECKOUT_LINK_UPDATED
+  SUBSCRIPTION_CREATED
+  SUBSCRIPTION_CANCELLED
+  BILLING_TRIGGERED
+  TOPUP_RECEIVED
+  WEBHOOK_CONFIGURED
+  MERCHANT_PROFILE_UPDATED
+}
+
+// ============================================
+// ENUMS
+// ============================================
+
+enum LedgerNetwork {
+  DEVNET
+  TESTNET
+  MAINNET
+}

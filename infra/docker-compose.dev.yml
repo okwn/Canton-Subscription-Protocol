@@ -1,0 +1,65 @@
+version: '3.9'
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: canton
+      POSTGRES_USER: canton
+      POSTGRES_PASSWORD: canton_dev_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - canton_dev_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U canton"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: ..
+      dockerfile: Dockerfile.api
+    ports:
+      - "3001:3001"
+    environment:
+      DATABASE_URL: postgresql://canton:canton_dev_password@db:5432/canton
+      NODE_ENV: development
+      API_PORT: "3001"
+      BILLING_MODE: dry-run
+      LIGHTHOUSE_API_URL: https://lighthouse.cantonloop.com
+    depends_on:
+      db:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile.worker
+    ports:
+      - "3002:3002"
+    environment:
+      DATABASE_URL: postgresql://canton:canton_dev_password@db:5432/canton
+      NODE_ENV: development
+      BILLING_INTERVAL_MS: "60000"
+      BILLING_MODE: dry-run
+      LIGHTHOUSE_API_URL: https://lighthouse.cantonloop.com
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ..
+      dockerfile: Dockerfile.web
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:3001
+      NEXT_PUBLIC_EXPLORER_URL: https://lighthouse.cantonloop.com
+    depends_on:
+      - api
+
+volumes:
+  canton_dev_db:
